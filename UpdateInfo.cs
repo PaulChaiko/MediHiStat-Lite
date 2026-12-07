@@ -13,10 +13,10 @@ public static class UpdateInfo
         try
         {
             string label = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "UPDATE_VERSION.txt")).Trim();
-            if (Regex.IsMatch(label, @"^update[0-9]+$")) return label;
+            if (Regex.IsMatch(label, @"^(?:update[0-9]+|[0-9]+\.[0-9]+\.[0-9]+)$")) return label;
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        return "update4";
+        return typeof(UpdateInfo).Assembly.GetName().Version!.ToString(3);
     }
 }

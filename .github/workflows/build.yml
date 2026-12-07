@@ -20,18 +20,21 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve update label
+      - name: Resolve build version
+        id: version
         shell: pwsh
         run: |
           $branch = if ($env:GITHUB_HEAD_REF) { $env:GITHUB_HEAD_REF } else { $env:GITHUB_REF_NAME }
           $label = if ($branch -match '^update[0-9]+$') { $branch } else { (Get-Content UPDATE_VERSION.txt -Raw).Trim() }
-          if ($label -notmatch '^update[0-9]+$') { throw 'Invalid update label' }
-          "UPDATE_LABEL=$label" >> $env:GITHUB_ENV
+          if ($label -notmatch '^(?:update[0-9]+|[0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid build version' }
+          "version=$label" >> $env:GITHUB_OUTPUT
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
@@ -54,9 +57,72 @@ jobs:
       - name: Publish Windows application
         run: dotnet publish MediHiStat.csproj --configuration Release --runtime win-x64 --self-contained true --output publish
 
+      - name: Verify the stable build version
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $expected = $env:BUILD_VERSION
+          $packageVersion = (Get-Content publish/UPDATE_VERSION.txt -Raw).Trim()
+          $assemblyVersion = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path publish/MediHiStat.dll)).Version.ToString(3)
+          $fileVersion = (Get-Item publish/MediHiStat.exe).VersionInfo.FileVersion
+          if ($expected -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+              $packageVersion -ne $expected -or $assemblyVersion -ne $expected -or $fileVersion -ne "$expected.0") {
+            throw "Version mismatch: expected $expected, package $packageVersion, assembly $assemblyVersion, exe $fileVersion"
+          }
+
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: MediHiStat-Lite-win-x64 - ${{ env.UPDATE_LABEL }}
+          name: MediHiStat-Lite-win-x64 - ${{ steps.version.outputs.version }}
           path: publish
           if-no-files-found: error
+
+  draft-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-draft]')
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: MediHiStat-Lite-win-x64 - ${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/release-package
+
+      - name: Package the verified Windows build
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'release-package'
+          $archive = "MediHiStat-Lite-$env:VERSION-win-x64.zip"
+          if (!(Test-Path (Join-Path $package 'MediHiStat.exe'))) { throw 'Missing executable' }
+          if (Get-ChildItem $package -Recurse -File -Include *.db,*.db-*,*.sqlite,*.sqlite3,*.xlsx,*.csv) {
+            throw 'Unexpected database or data file in the release package'
+          }
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content "$archive.sha256" -Encoding ascii
+
+      - name: Save GitHub Release draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          $archive = "MediHiStat-Lite-$env:VERSION-win-x64.zip"
+          $existingTags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to check existing releases' }
+          if ($existingTags -contains $tag) { throw "A release for $tag already exists" }
+          $existingRef = git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to check the release tag' }
+          if ($existingRef) { throw "Tag $tag already exists" }
+          gh release create $tag $archive "$archive.sha256" --draft --target $env:GITHUB_SHA --title "MediHiStat Lite $env:VERSION" --notes-file RELEASE_NOTES.md
+          if ($LASTEXITCODE -ne 0) { throw "Unable to save the release draft for $tag" }
